@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -32,7 +33,11 @@ type paymentRepository interface {
 	GetTransactionByFilterID(ctx context.Context, id string) (*models.TransactionModel, error)
 	CreateTransaction(ctx context.Context, data *repo.CreateTransactionData) (string, error)
 	UpdateTransaction(ctx context.Context, txnId string, status types.PaymentStatus, provider types.PaymentProvider) error
+	SetCheckoutSession(ctx context.Context, txnId string, provider types.PaymentProvider, checkoutURL string) error
 }
+
+// checkoutSessionReuseWindow is how long a retry can reuse an unpaid checkout session.
+const checkoutSessionReuseWindow = 30 * time.Minute
 
 type paymentCache interface {
 	Exists(ctx context.Context, keys ...string) *redis.IntCmd
@@ -77,17 +82,16 @@ func (s *PaymentService) sendApiRequest(ctx context.Context, url, secretKey stri
 	}
 	defer response.Body.Close()
 
-	if response.StatusCode >= 500 {
-		errorBody, err := io.ReadAll(response.Body)
-		if err != nil {
-			log.Error().Str("provider_url", url).Err(err).Msg("Failed to read gateway error response")
-			return nil, util.ErrGatewayUnavailable
+	if response.StatusCode >= 400 {
+		// A 5xx is transient and can be retried or failed over; a 4xx is a permanent rejection.
+		sentinel := util.ErrProviderRejected
+		if response.StatusCode >= 500 {
+			sentinel = util.ErrGatewayUnavailable
 		}
 
 		var gatewayErr contracts.GatewayErrorResponse
-		if err := json.Unmarshal(errorBody, &gatewayErr); err != nil {
-			log.Error().Str("provider_url", url).Err(err).Msg("Failed to unmarshal gateway error response")
-			return nil, util.ErrGatewayUnavailable
+		if errorBody, err := io.ReadAll(response.Body); err == nil {
+			_ = json.Unmarshal(errorBody, &gatewayErr)
 		}
 
 		// Log error details for debugging
@@ -100,7 +104,7 @@ func (s *PaymentService) sendApiRequest(ctx context.Context, url, secretKey stri
 			Str("error_id", gatewayErr.ErrorID).
 			Msg("Gateway error response")
 
-		return nil, util.ErrGatewayUnavailable
+		return nil, sentinel
 	}
 
 	body, err := io.ReadAll(response.Body)
@@ -139,6 +143,13 @@ func (s *PaymentService) generatePaystackCheckout(ctx context.Context, req *cont
 		return "", err
 	}
 
+	if !checkoutInfo.Status || checkoutInfo.Data.AuthorizationUrl == "" {
+		log.Error().
+			Str("message", checkoutInfo.Message).
+			Msg("Paystack did not return a checkout url")
+		return "", util.ErrProviderRejected
+	}
+
 	return checkoutInfo.Data.AuthorizationUrl, nil
 }
 
@@ -151,7 +162,7 @@ func (s *PaymentService) generateFlutterwaveCheckout(ctx context.Context, req *c
 
 	httpResp, err := s.sendApiRequest(
 		ctx,
-		fmt.Sprintf("%s/v3/payments", s.env.FlutterwaveApiUrl),
+		fmt.Sprintf("%s/payments", s.env.FlutterwaveApiUrl),
 		s.env.FlutterwaveSecretKey,
 		bytes.NewBuffer(payload),
 	)
@@ -165,10 +176,17 @@ func (s *PaymentService) generateFlutterwaveCheckout(ctx context.Context, req *c
 		return "", err
 	}
 
+	if !checkoutInfo.Status || checkoutInfo.Data.Link == "" {
+		log.Error().
+			Str("message", checkoutInfo.Message).
+			Msg("Flutterwave did not return a checkout link")
+		return "", util.ErrProviderRejected
+	}
+
 	return checkoutInfo.Data.Link, nil
 }
 
-func (s *PaymentService) buildCheckoutPayloads(req *pb.InitiateCheckoutRequest, txnID string, amount int64) (
+func (s *PaymentService) buildCheckoutPayloads(req *pb.InitiateCheckoutRequest, txnID string, amount, tipAmount int64) (
 	*contracts.PaystackCheckoutRequest,
 	*contracts.FlutterwaveCheckoutRequest,
 	error,
@@ -178,7 +196,7 @@ func (s *PaymentService) buildCheckoutPayloads(req *pb.InitiateCheckoutRequest, 
 		UserID:       req.UserId,
 		TripRating:   req.TripRating,
 		RiderComment: req.RiderComment,
-		DriverTip:    req.DriverTip * 100,
+		DriverTip:    tipAmount,
 	}
 
 	paystackMetadata, err := json.Marshal(metadata)
@@ -189,14 +207,14 @@ func (s *PaymentService) buildCheckoutPayloads(req *pb.InitiateCheckoutRequest, 
 
 	paystackPayload := &contracts.PaystackCheckoutRequest{
 		Email:     req.Email,
-		Amount:    amount + metadata.DriverTip, // kobo amount
+		Amount:    amount + tipAmount, // kobo amount
 		Reference: txnID,
 		Channels:  []string{"bank_transfer"},
 		Metadata:  string(paystackMetadata),
 	}
 
 	flutterwavePayload := &contracts.FlutterwaveCheckoutRequest{
-		Amount: (amount / 100) + req.DriverTip, // naira amount
+		Amount: float64(amount+tipAmount) / 100, // naira amount, keeping kobo as decimals
 		TxRef:  txnID,
 		Meta:   metadata,
 		Customer: &contracts.FlutterwaveCustomer{
@@ -221,77 +239,74 @@ func (s *PaymentService) resolvePaymentProvider(ctx context.Context, cacheKey st
 	return types.ProviderPaystack
 }
 
+// generateCheckoutUrl retries a provider while it is unavailable. Any other error,
+// including a rejection, is returned immediately.
 func (s *PaymentService) generateCheckoutUrl(
 	ctx context.Context,
 	provider types.PaymentProvider,
-	txnType types.TransactionType,
 	paystackPayload *contracts.PaystackCheckoutRequest,
 	flutterwavePayload *contracts.FlutterwaveCheckoutRequest,
 ) (string, error) {
-	var url string
-	var err error
+	const maxAttempts = 3
 
-	for i := range 3 {
+	for attempt := 1; ; attempt++ {
+		var url string
+		var err error
 		switch provider {
 		case types.ProviderPaystack:
 			url, err = s.generatePaystackCheckout(ctx, paystackPayload)
-
 		case types.ProviderFlutterwave:
 			url, err = s.generateFlutterwaveCheckout(ctx, flutterwavePayload)
 		}
 
-		if err == nil {
-			break
+		if err == nil || !s.isGatewayUnavailable(err) || attempt == maxAttempts {
+			return url, err
 		}
 
-		if s.isGatewayUnavailable(err) {
-			// Abort payment attempt if fallback gateway is also unavailble
-			if i == 2 && provider == types.ProviderFlutterwave {
-				log.Warn().Msg("All payment gateways are currently unavailable!")
+		log.Warn().Int("attempt", attempt).Msgf("%v gateway is currently unavailable. retrying...", provider)
 
-				// Update transaction details
-				err = s.repo.UpdateTransaction(
-					ctx,
-					flutterwavePayload.TxRef,
-					types.PaymentStatusAborted,
-					types.ProviderFlutterwave,
-				)
-				if err != nil {
-					return "", util.ErrGatewayUnavailable
-				}
-
-				// Update analytics
-				tripEvent := &models.TripEventModel{
-					TransactionRef:  flutterwavePayload.TxRef,
-					PaymentProvider: types.ProviderFlutterwave,
-					PaymentStatus:   types.PaymentStatusAborted,
-					Amount:          decimal.NewFromInt(flutterwavePayload.Amount),
-					TransactionType: txnType,
-				}
-				err = analytics.SendEvent(ctx, s.bus, tripEvent)
-				if err != nil {
-					return "", util.ErrGatewayUnavailable
-				}
-
-				return "", util.ErrGatewayUnavailable
-			}
-
-			log.Warn().Int("attempt", i+1).Msgf("%v gateway is currently unavailable. retrying...", provider)
-			continue
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
 		}
 	}
+}
 
-	return url, err
+// abortCheckout settles a transaction that no provider could open a session for.
+func (s *PaymentService) abortCheckout(ctx context.Context, txnID string, data *repo.CreateTransactionData) {
+	log.Warn().Str("txn_id", txnID).Msg("All payment gateways are currently unavailable!")
+
+	if err := s.repo.UpdateTransaction(ctx, txnID, types.PaymentStatusAborted, types.ProviderFlutterwave); err != nil {
+		log.Error().Err(err).Str("txn_id", txnID).Msg("Failed to abort transaction")
+	}
+
+	tripEvent := &models.TripEventModel{
+		TransactionRef:  txnID,
+		PaymentProvider: types.ProviderFlutterwave,
+		PaymentStatus:   types.PaymentStatusAborted,
+		Amount:          decimal.New(data.ExpectedAmount, -2),
+		TransactionType: data.Type,
+	}
+	if err := analytics.SendEvent(ctx, s.bus, tripEvent); err != nil {
+		log.Error().Err(err).Str("txn_id", txnID).Msg("Failed to record aborted checkout")
+	}
 }
 
 func (s *PaymentService) InitiateCheckout(ctx context.Context, req *pb.InitiateCheckoutRequest) (*pb.InitiateCheckoutResponse, error) {
 	const gatewayStatusKey = "gateway:paystack:status"
 
-	var checkoutUrl string
-	var txnID string
-	var txAmount int64
+	var txnData repo.CreateTransactionData
+	var filterID string
+	var tipAmount int64
 
 	if req.TxnType == string(types.TransactionRideFare) {
+		// Tips are sent in naira and stored as kobo, so the webhook can verify the full charged amount.
+		tipAmount = req.DriverTip * 100
+		if tipAmount < 0 {
+			return nil, status.Error(codes.InvalidArgument, "invalid tip amount")
+		}
+
 		trip, err := s.repo.GetTripByID(ctx, req.TripId)
 		if err != nil {
 			if err == util.ErrDocumentNotFound {
@@ -307,28 +322,12 @@ func (s *PaymentService) InitiateCheckout(ctx context.Context, req *pb.InitiateC
 			return nil, status.Error(codes.FailedPrecondition, "this trip is not awaiting payment")
 		}
 
-		// Check for unfinished checkout session for ride fare
-		existingTxn, err := s.repo.GetTransactionByFilterID(ctx, trip.ID.Hex())
-		if err != nil {
-			return nil, status.Error(codes.Internal, "internal server error")
-		}
-
-		if existingTxn != nil && existingTxn.Status == types.PaymentStatusPending {
-			// Use existing transaction
-			txnID = existingTxn.ID.Hex()
-			txAmount = existingTxn.Amount
-		} else {
-			// Create new transaction
-			txnID, err = s.repo.CreateTransaction(ctx, &repo.CreateTransactionData{
-				TripID: trip.ID.Hex(),
-				Amount: trip.RideFare,
-				Type:   types.TransactionRideFare,
-			})
-			if err != nil {
-				return nil, status.Error(codes.Internal, "internal server error")
-			}
-
-			txAmount = trip.RideFare
+		filterID = trip.ID.Hex()
+		txnData = repo.CreateTransactionData{
+			TripID:         filterID,
+			Amount:         trip.RideFare,
+			ExpectedAmount: trip.RideFare + tipAmount,
+			Type:           types.TransactionRideFare,
 		}
 	} else {
 		driver, err := s.repo.GetDriverByID(ctx, req.UserId)
@@ -343,76 +342,68 @@ func (s *PaymentService) InitiateCheckout(ctx context.Context, req *pb.InitiateC
 			return nil, status.Error(codes.FailedPrecondition, "you have no outstanding returns to pay")
 		}
 
-		// Check for unfinished checkout session for driver returns
-		existingTxn, err := s.repo.GetTransactionByFilterID(ctx, driver.ID.Hex())
-		if err != nil {
+		filterID = driver.ID.Hex()
+		txnData = repo.CreateTransactionData{
+			DriverID:       filterID,
+			Amount:         driver.OutstandingReturns,
+			ExpectedAmount: driver.OutstandingReturns,
+			Type:           types.TransactionReturns,
+		}
+	}
+
+	// Providers reject a reused reference, so a retry can only reuse a recent session
+	// opened for the same amount. Otherwise it gets a new transaction, and the earlier
+	// one stays pending in case its session is still paid.
+	existingTxn, err := s.repo.GetTransactionByFilterID(ctx, filterID)
+	if err != nil {
+		return nil, status.Error(codes.Internal, "internal server error")
+	}
+	if existingTxn != nil &&
+		existingTxn.CheckoutURL != "" &&
+		existingTxn.ExpectedAmount == txnData.ExpectedAmount &&
+		time.Since(existingTxn.UpdatedAt) < checkoutSessionReuseWindow {
+		return &pb.InitiateCheckoutResponse{CheckoutUrl: existingTxn.CheckoutURL}, nil
+	}
+
+	txnID, err := s.repo.CreateTransaction(ctx, &txnData)
+	if err != nil {
+		return nil, status.Error(codes.Internal, "internal server error")
+	}
+
+	paystackPayload, flutterwavePayload, err := s.buildCheckoutPayloads(req, txnID, txnData.Amount, tipAmount)
+	if err != nil {
+		return nil, status.Error(codes.Internal, "internal server error")
+	}
+
+	provider := s.resolvePaymentProvider(ctx, gatewayStatusKey)
+	checkoutUrl, err := s.generateCheckoutUrl(ctx, provider, paystackPayload, flutterwavePayload)
+
+	if err != nil && s.isGatewayUnavailable(err) && provider == types.ProviderPaystack {
+		// Mark primary payment gateway as unavailable and fall back to Flutterwave
+		if err := s.cache.Set(ctx, gatewayStatusKey, "unavailable", 30*time.Minute).Err(); err != nil {
+			log.Error().Err(err).Msg("Error setting gateway status")
+		}
+
+		provider = types.ProviderFlutterwave
+		checkoutUrl, err = s.generateCheckoutUrl(ctx, provider, nil, flutterwavePayload)
+	}
+
+	if err != nil {
+		switch {
+		case errors.Is(err, util.ErrProviderRejected):
+			// A rejected request is permanent; retrying or falling back won't fix it.
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		case s.isGatewayUnavailable(err):
+			s.abortCheckout(ctx, txnID, &txnData)
+			return nil, status.Error(codes.Unavailable, util.ErrGatewayUnavailable.Error())
+		default:
 			return nil, status.Error(codes.Internal, "internal server error")
 		}
-
-		if existingTxn != nil && existingTxn.Status == types.PaymentStatusPending {
-			// Use existing transaction
-			txnID = existingTxn.ID.Hex()
-			txAmount = existingTxn.Amount
-		} else {
-			// Create new transaction
-			txnID, err = s.repo.CreateTransaction(ctx, &repo.CreateTransactionData{
-				DriverID: driver.ID.Hex(),
-				Amount:   driver.OutstandingReturns,
-				Type:     types.TransactionReturns,
-			})
-			if err != nil {
-				return nil, status.Error(codes.Internal, "internal server error")
-			}
-
-			txAmount = driver.OutstandingReturns
-		}
 	}
 
-	// Select payment provider
-	provider := s.resolvePaymentProvider(ctx, gatewayStatusKey)
-
-	// Configure checkout request payloads
-	paystackPayload, flutterwavePayload, err := s.buildCheckoutPayloads(req, txnID, txAmount)
-	if err != nil {
-		return nil, status.Error(codes.Internal, "internal server error")
-	}
-
-	// Generate checkout url
-	checkoutUrl, err = s.generateCheckoutUrl(
-		ctx,
-		provider,
-		types.TransactionType(req.TxnType),
-		paystackPayload,
-		flutterwavePayload,
-	)
-	if err != nil {
-		if s.isGatewayUnavailable(err) && provider == types.ProviderPaystack {
-			// Mark primary payment gateway as unavailable
-			if err := s.cache.Set(ctx, gatewayStatusKey, "unavailable", 30*time.Minute).Err(); err != nil {
-				log.Error().Err(err).Msg("Error setting gateway status")
-			}
-
-			// Retry payment attempt with fallback gateway
-			checkoutUrl, err = s.generateCheckoutUrl(
-				ctx,
-				types.ProviderFlutterwave,
-				types.TransactionType(req.TxnType),
-				nil,
-				flutterwavePayload,
-			)
-			if err != nil {
-				// Notify the client that payment gateways are unavailable
-				if s.isGatewayUnavailable(err) {
-					return nil, status.Error(codes.Unavailable, err.Error())
-				}
-
-				return nil, status.Error(codes.Internal, "internal server error")
-			}
-
-			return &pb.InitiateCheckoutResponse{CheckoutUrl: checkoutUrl}, nil
-		}
-
-		return nil, status.Error(codes.Internal, "internal server error")
+	if err := s.repo.SetCheckoutSession(ctx, txnID, provider, checkoutUrl); err != nil {
+		// The checkout still works; a retry just opens a new session instead of reusing this one.
+		log.Warn().Err(err).Str("txn_id", txnID).Msg("Failed to store checkout session")
 	}
 
 	return &pb.InitiateCheckoutResponse{CheckoutUrl: checkoutUrl}, nil

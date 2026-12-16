@@ -123,6 +123,8 @@ type TransactionModel struct {
 	DriverRecipientCode string                `bson:"driver_recipient_code,omitempty"`
 	Provider            types.PaymentProvider `bson:"provider,omitempty"`
 	Amount              int64                 `bson:"amount"`
+	ExpectedAmount      int64                 `bson:"expected_amount,omitempty"`
+	CheckoutURL         string                `bson:"checkout_url,omitempty"`
 	Status              types.PaymentStatus   `bson:"status"`
 	Type                types.TransactionType `bson:"type"`
 	TransferFee         int64                 `bson:"transfer_fee,omitempty"`

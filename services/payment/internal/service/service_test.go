@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,6 +34,7 @@ type paymentRepoStub struct {
 	getTransactionByFilter func(ctx context.Context, id string) (*models.TransactionModel, error)
 	createTransactionFn    func(ctx context.Context, data *repo.CreateTransactionData) (string, error)
 	updateTransactionFn    func(ctx context.Context, txnId string, status types.PaymentStatus, provider types.PaymentProvider) error
+	setCheckoutSessionFn   func(ctx context.Context, txnId string, provider types.PaymentProvider, checkoutURL string) error
 }
 
 func (s *paymentRepoStub) GetTripByID(ctx context.Context, tripId string) (*models.TripModel, error) {
@@ -45,10 +47,19 @@ func (s *paymentRepoStub) GetTransactionByFilterID(ctx context.Context, id strin
 	return s.getTransactionByFilter(ctx, id)
 }
 func (s *paymentRepoStub) CreateTransaction(ctx context.Context, data *repo.CreateTransactionData) (string, error) {
+	if s.createTransactionFn == nil {
+		return bson.NewObjectID().Hex(), nil
+	}
 	return s.createTransactionFn(ctx, data)
 }
 func (s *paymentRepoStub) UpdateTransaction(ctx context.Context, txnId string, status types.PaymentStatus, provider types.PaymentProvider) error {
 	return s.updateTransactionFn(ctx, txnId, status, provider)
+}
+func (s *paymentRepoStub) SetCheckoutSession(ctx context.Context, txnId string, provider types.PaymentProvider, checkoutURL string) error {
+	if s.setCheckoutSessionFn == nil {
+		return nil
+	}
+	return s.setCheckoutSessionFn(ctx, txnId, provider, checkoutURL)
 }
 
 type paymentCacheStub struct {
@@ -198,6 +209,15 @@ func newPaystack500(t *testing.T) (svr *httptest.Server, transport *interceptRou
 	return
 }
 
+func newPaystack400(t *testing.T) (svr *httptest.Server, transport *interceptRoundTripper) {
+	svr = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		w.Write([]byte(`{"status":false,"message":"Duplicate Transaction Reference","type":"validation_error","code":"duplicate_reference"}`))
+	}))
+	transport = &interceptRoundTripper{paystackURL: svr.URL}
+	return
+}
+
 func newFlutterwaveOK(t *testing.T) (svr *httptest.Server, transport *interceptRoundTripper) {
 	svr = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -272,13 +292,14 @@ func TestPayInitiate_RideFare_TripRepoError(t *testing.T) {
 	}
 }
 
-func TestPayInitiate_RideFare_ExistingPendingTxn(t *testing.T) {
-	psSrv, tr := newPaystackOK(t)
-	defer psSrv.Close()
-
+func TestPayInitiate_RideFare_ReusesRecentSession(t *testing.T) {
 	trip := tripModel(500000)
 	existing := txnModel(bson.NewObjectID(), 500000, types.PaymentStatusPending)
+	existing.ExpectedAmount = 500000
+	existing.CheckoutURL = "https://checkout.paystack.com/existing"
+	existing.UpdatedAt = time.Now().Add(-5 * time.Minute)
 
+	// No HTTP client or createTransactionFn: reusing the session must not reach either.
 	svc := buildPaymentService(&paymentRepoStub{
 		getTripByIDFn: func(ctx context.Context, tripId string) (*models.TripModel, error) {
 			return trip, nil
@@ -287,7 +308,6 @@ func TestPayInitiate_RideFare_ExistingPendingTxn(t *testing.T) {
 			return existing, nil
 		},
 	}, cacheExistsCmd(0, nil), nil)
-	svc.httpClient = &http.Client{Transport: tr}
 
 	resp, err := svc.InitiateCheckout(context.Background(), &pb.InitiateCheckoutRequest{
 		TripId:  trip.ID.Hex(),
@@ -298,8 +318,8 @@ func TestPayInitiate_RideFare_ExistingPendingTxn(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if resp.CheckoutUrl != "https://checkout.paystack.com/test" {
-		t.Fatalf("expected paystack checkout url, got %s", resp.CheckoutUrl)
+	if resp.CheckoutUrl != existing.CheckoutURL {
+		t.Fatalf("expected the stored checkout url, got %s", resp.CheckoutUrl)
 	}
 }
 
@@ -340,6 +360,141 @@ func TestPayInitiate_RideFare_NewTxn(t *testing.T) {
 	}
 	if resp.CheckoutUrl != "https://checkout.paystack.com/test" {
 		t.Fatalf("expected checkout url, got %s", resp.CheckoutUrl)
+	}
+}
+
+func TestPayInitiate_RideFare_StoresExpectedTotal(t *testing.T) {
+	psSrv, tr := newPaystackOK(t)
+	defer psSrv.Close()
+
+	trip := tripModel(500000)
+	txnID := bson.NewObjectID().Hex()
+	var created *repo.CreateTransactionData
+
+	svc := buildPaymentService(&paymentRepoStub{
+		getTripByIDFn: func(ctx context.Context, tripId string) (*models.TripModel, error) {
+			return trip, nil
+		},
+		getTransactionByFilter: func(ctx context.Context, id string) (*models.TransactionModel, error) {
+			return nil, nil
+		},
+		createTransactionFn: func(ctx context.Context, data *repo.CreateTransactionData) (string, error) {
+			created = data
+			return txnID, nil
+		},
+	}, cacheExistsCmd(0, nil), nil)
+	svc.httpClient = &http.Client{Transport: tr}
+
+	_, err := svc.InitiateCheckout(context.Background(), &pb.InitiateCheckoutRequest{
+		TripId:    trip.ID.Hex(),
+		UserId:    trip.UserID.Hex(),
+		Email:     "user@test.com",
+		TxnType:   string(types.TransactionRideFare),
+		DriverTip: 200,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if created == nil {
+		t.Fatal("expected a transaction to be created")
+	}
+	if created.Amount != trip.RideFare {
+		t.Fatalf("expected fare amount %d, got %d", trip.RideFare, created.Amount)
+	}
+	if created.ExpectedAmount != trip.RideFare+20000 {
+		t.Fatalf("expected total %d including tip, got %d", trip.RideFare+20000, created.ExpectedAmount)
+	}
+}
+
+func TestPayInitiate_RideFare_ChangedAmountOpensNewSession(t *testing.T) {
+	psSrv, tr := newPaystackOK(t)
+	defer psSrv.Close()
+
+	trip := tripModel(500000)
+	existing := txnModel(bson.NewObjectID(), 500000, types.PaymentStatusPending)
+	existing.ExpectedAmount = 500000
+	existing.CheckoutURL = "https://checkout.paystack.com/existing"
+	existing.UpdatedAt = time.Now()
+
+	newTxnID := bson.NewObjectID().Hex()
+	var created *repo.CreateTransactionData
+	var storedTxn, storedURL string
+	var storedProvider types.PaymentProvider
+
+	svc := buildPaymentService(&paymentRepoStub{
+		getTripByIDFn: func(ctx context.Context, tripId string) (*models.TripModel, error) {
+			return trip, nil
+		},
+		getTransactionByFilter: func(ctx context.Context, id string) (*models.TransactionModel, error) {
+			return existing, nil
+		},
+		createTransactionFn: func(ctx context.Context, data *repo.CreateTransactionData) (string, error) {
+			created = data
+			return newTxnID, nil
+		},
+		setCheckoutSessionFn: func(ctx context.Context, txnId string, provider types.PaymentProvider, checkoutURL string) error {
+			storedTxn, storedProvider, storedURL = txnId, provider, checkoutURL
+			return nil
+		},
+	}, cacheExistsCmd(0, nil), nil)
+	svc.httpClient = &http.Client{Transport: tr}
+
+	// Adding a tip changes the total, so the old session can't be reused.
+	resp, err := svc.InitiateCheckout(context.Background(), &pb.InitiateCheckoutRequest{
+		TripId:    trip.ID.Hex(),
+		UserId:    trip.UserID.Hex(),
+		Email:     "user@test.com",
+		TxnType:   string(types.TransactionRideFare),
+		DriverTip: 200,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if created == nil || created.ExpectedAmount != trip.RideFare+20000 {
+		t.Fatalf("expected a new transaction for the new total, got %+v", created)
+	}
+	if resp.CheckoutUrl != "https://checkout.paystack.com/test" {
+		t.Fatalf("expected a new checkout url, got %s", resp.CheckoutUrl)
+	}
+	if storedTxn != newTxnID || storedProvider != types.ProviderPaystack || storedURL != resp.CheckoutUrl {
+		t.Fatalf("expected the new session to be stored, got %s %s %s", storedTxn, storedProvider, storedURL)
+	}
+}
+
+func TestPayInitiate_RideFare_ProviderRejectionIsNotRetried(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+		w.Write([]byte(`{"status":false,"message":"Duplicate Transaction Reference","type":"validation_error","code":"duplicate_reference"}`))
+	}))
+	defer srv.Close()
+
+	trip := tripModel(500000)
+	svc := buildPaymentService(&paymentRepoStub{
+		getTripByIDFn: func(ctx context.Context, tripId string) (*models.TripModel, error) {
+			return trip, nil
+		},
+		getTransactionByFilter: func(ctx context.Context, id string) (*models.TransactionModel, error) {
+			return nil, nil
+		},
+		createTransactionFn: func(ctx context.Context, data *repo.CreateTransactionData) (string, error) {
+			return bson.NewObjectID().Hex(), nil
+		},
+	}, cacheExistsCmd(0, nil), nil)
+	svc.httpClient = &http.Client{Transport: &interceptRoundTripper{paystackURL: srv.URL}}
+
+	_, err := svc.InitiateCheckout(context.Background(), &pb.InitiateCheckoutRequest{
+		TripId:  trip.ID.Hex(),
+		UserId:  trip.UserID.Hex(),
+		Email:   "user@test.com",
+		TxnType: string(types.TransactionRideFare),
+	})
+	if grpcCode(err) != codes.FailedPrecondition {
+		t.Fatalf("expected FailedPrecondition, got %v", err)
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("expected a single provider attempt, got %d", attempts.Load())
 	}
 }
 
@@ -688,7 +843,7 @@ func TestPayBuildCheckoutPayloads(t *testing.T) {
 		TripRating:   4,
 		RiderComment: "great",
 		DriverTip:    200,
-	}, "txn-123", 500000)
+	}, "txn-123", 500000, 20000)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -702,7 +857,7 @@ func TestPayBuildCheckoutPayloads(t *testing.T) {
 		t.Fatalf("expected txn reference")
 	}
 	if fw.Amount != 5200 {
-		t.Fatalf("expected naira amount 5200 (5000 + 200), got %d", fw.Amount)
+		t.Fatalf("expected naira amount 5200 (5000 + 200), got %v", fw.Amount)
 	}
 	if fw.Customer.Email != "user@test.com" {
 		t.Fatalf("expected customer email")
@@ -801,5 +956,18 @@ func TestPayInitiate_Returns_RejectsInvalidRequests(t *testing.T) {
 				t.Fatalf("expected %v, got %v", tc.wantCode, grpcCode(err))
 			}
 		})
+	}
+}
+
+func TestPayBuildCheckoutPayloads_FlutterwaveKeepsKobo(t *testing.T) {
+	svc := buildPaymentService(nil, nil, nil)
+
+	// Returns are not whole naira; truncating them would fail the webhook amount check.
+	_, fw, err := svc.buildCheckoutPayloads(&pb.InitiateCheckoutRequest{Email: "driver@test.com"}, "txn-123", 123456, 0)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if fw.Amount != 1234.56 {
+		t.Fatalf("expected 1234.56 naira, got %v", fw.Amount)
 	}
 }

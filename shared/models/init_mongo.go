@@ -490,7 +490,9 @@ func CreateTransactionsCollection(db *mongo.Database, name string) (*mongo.Colle
 				"enum":        []string{"paystack", "flutterwave"},
 				"description": "must be one of the supported payment providers",
 			},
-			"amount": bson.M{"bsonType": "long"},
+			"amount":          bson.M{"bsonType": "long"},
+			"expected_amount": bson.M{"bsonType": "long"},
+			"checkout_url":    bson.M{"bsonType": "string"},
 			"status": bson.M{
 				"enum":        []string{"pending", "success", "failed", "reversed", "aborted"},
 				"description": "must be a valid payment status value",

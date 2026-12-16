@@ -1,5 +1,10 @@
 package contracts
 
+import (
+	"bytes"
+	"encoding/json"
+)
+
 type GatewayErrorResponse struct {
 	Message string `json:"message,omitempty"`
 	Code    string `json:"code,omitempty"`
@@ -15,12 +20,33 @@ type PaymentMetadata struct {
 	DriverTip    int64  `json:"driver_tip,omitempty"`
 }
 
+// PaystackMetadata reads checkout metadata whether Paystack echoes it back as an
+// object or as the JSON string it was sent as. Any other shape (transfer events
+// carry none) decodes to the zero value.
+type PaystackMetadata struct {
+	PaymentMetadata
+}
+
+func (m *PaystackMetadata) UnmarshalJSON(data []byte) error {
+	var raw string
+	if err := json.Unmarshal(data, &raw); err == nil {
+		data = []byte(raw)
+	}
+
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
+
+	return json.Unmarshal(trimmed, &m.PaymentMetadata)
+}
+
 type FlutterwaveCustomer struct {
 	Email string `json:"email"`
 }
 
 type FlutterwaveCheckoutRequest struct {
-	Amount   int64                `json:"amount"`
+	Amount   float64              `json:"amount"`
 	TxRef    string               `json:"tx_ref"`
 	Customer *FlutterwaveCustomer `json:"customer"`
 	Meta     *PaymentMetadata     `json:"meta"`
@@ -108,14 +134,24 @@ type BulkTransferPayload struct {
 	Transfers []*TransferDetails `json:"transfers"`
 }
 
+type BulkTransferResponse struct {
+	Status  bool   `json:"status"`
+	Message string `json:"message"`
+	Data    []struct {
+		Reference    string `json:"reference"`
+		TransferCode string `json:"transfer_code"`
+		Status       string `json:"status"`
+	} `json:"data"`
+}
+
 type PaystackWebhookPayload struct {
 	Event string `json:"event"`
 	Data  struct {
-		Reference     string `json:"reference"`
-		Status        string `json:"status"`
-		Amount        int64  `json:"amount"`
-		ProcessingFee int64  `json:"fees"`
-		Metadata      string `json:"metadata"`
+		Reference     string           `json:"reference"`
+		Status        string           `json:"status"`
+		Amount        int64            `json:"amount"`
+		ProcessingFee int64            `json:"fees"`
+		Metadata      PaystackMetadata `json:"metadata"`
 		Recipient     struct {
 			Email         string `json:"email"`
 			RecipientCode string `json:"recipient_code"`
@@ -126,10 +162,23 @@ type PaystackWebhookPayload struct {
 type FlutterwaveWebhookPayload struct {
 	Event string `json:"event"`
 	Data  struct {
+		ID            int64           `json:"id"`
 		Status        string          `json:"status"`
 		Amount        float64         `json:"amount"`
 		TxRef         string          `json:"tx_ref"`
 		ProcessingFee float64         `json:"app_fee"`
 		Meta          PaymentMetadata `json:"meta"`
+	} `json:"data"`
+}
+
+type FlutterwaveVerificationResponse struct {
+	Status  string `json:"status"`
+	Message string `json:"message"`
+	Data    struct {
+		ID       int64   `json:"id"`
+		TxRef    string  `json:"tx_ref"`
+		Status   string  `json:"status"`
+		Amount   float64 `json:"amount"`
+		Currency string  `json:"currency"`
 	} `json:"data"`
 }

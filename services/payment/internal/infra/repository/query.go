@@ -1,6 +1,7 @@
 package repo
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"github.com/xerdin442/wayfare/shared/util"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 type PaymentRepository struct {
@@ -25,8 +27,10 @@ type CreateTransactionData struct {
 	DriverID            string
 	DriverRecipientCode string
 	Amount              int64
+	ExpectedAmount      int64
 	Type                types.TransactionType
 	TransferFee         int64
+	Status              types.PaymentStatus // defaults to pending
 }
 
 func NewPaymentRepository(db *mongo.Database) *PaymentRepository {
@@ -84,10 +88,15 @@ func (r *PaymentRepository) GetTransactionByFilterID(ctx context.Context, id str
 			{"trip_id": idHex},
 			{"driver_id": idHex},
 		},
+		"status": types.PaymentStatusPending,
 	}
 
 	var transaction models.TransactionModel
-	err = r.txnColl.FindOne(ctx, filter).Decode(&transaction)
+	err = r.txnColl.FindOne(
+		ctx,
+		filter,
+		options.FindOne().SetSort(bson.D{{Key: "created_at", Value: -1}}),
+	).Decode(&transaction)
 	if err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
 			return nil, nil
@@ -101,12 +110,13 @@ func (r *PaymentRepository) GetTransactionByFilterID(ctx context.Context, id str
 
 func (r *PaymentRepository) CreateTransaction(ctx context.Context, data *CreateTransactionData) (string, error) {
 	txn := &models.TransactionModel{
-		ID:        bson.NewObjectID(),
-		Amount:    data.Amount,
-		Type:      data.Type,
-		Status:    types.PaymentStatusPending,
-		CreatedAt: time.Now(),
-		UpdatedAt: time.Now(),
+		ID:             bson.NewObjectID(),
+		Amount:         data.Amount,
+		ExpectedAmount: data.ExpectedAmount,
+		Type:           data.Type,
+		Status:         cmp.Or(data.Status, types.PaymentStatusPending),
+		CreatedAt:      time.Now(),
+		UpdatedAt:      time.Now(),
 	}
 
 	if data.TripID != "" {
@@ -169,6 +179,7 @@ func (r *PaymentRepository) CreateBatchTransactions(ctx context.Context, data []
 			Type:                d.Type,
 			Status:              types.PaymentStatusPending,
 			DriverRecipientCode: d.DriverRecipientCode,
+			TransferFee:         d.TransferFee,
 			CreatedAt:           time.Now(),
 			UpdatedAt:           time.Now(),
 		})
@@ -242,6 +253,84 @@ func (r *PaymentRepository) UpdateBatchTransactions(ctx context.Context, txnIDs 
 	}
 
 	return nil
+}
+
+func (r *PaymentRepository) SetCheckoutSession(ctx context.Context, txnId string, provider types.PaymentProvider, checkoutURL string) error {
+	txnIdHex, err := bson.ObjectIDFromHex(txnId)
+	if err != nil {
+		log.Error().Err(err).Str("id", txnId).Msg("Invalid transaction ID")
+		return err
+	}
+
+	update := bson.M{
+		"$set": bson.M{
+			"provider":     provider,
+			"checkout_url": checkoutURL,
+			"updated_at":   time.Now().UTC(),
+		},
+	}
+
+	result, err := r.txnColl.UpdateOne(
+		ctx,
+		bson.M{"_id": txnIdHex, "status": types.PaymentStatusPending},
+		update,
+	)
+	if err != nil {
+		log.Error().Err(err).Str("collection", "transactions").Msg("Database update error")
+		return err
+	}
+	if result.MatchedCount == 0 {
+		return util.ErrDocumentNotFound
+	}
+
+	return nil
+}
+
+func (r *PaymentRepository) HasSuccessfulTransaction(ctx context.Context, tripId string) (bool, error) {
+	tripIdHex, err := bson.ObjectIDFromHex(tripId)
+	if err != nil {
+		log.Error().Err(err).Str("id", tripId).Msg("Invalid trip ID")
+		return false, err
+	}
+
+	count, err := r.txnColl.CountDocuments(
+		ctx,
+		bson.M{"trip_id": tripIdHex, "status": types.PaymentStatusSuccess},
+		options.Count().SetLimit(1),
+	)
+	if err != nil {
+		log.Error().Err(err).Str("collection", "transactions").Msg("Database query error")
+		return false, err
+	}
+
+	return count > 0, nil
+}
+
+func (r *PaymentRepository) GetPendingPayoutTransactions(ctx context.Context, recipientCodes []string) ([]*models.TransactionModel, error) {
+	if len(recipientCodes) == 0 {
+		return nil, nil
+	}
+
+	filter := bson.M{
+		"driver_recipient_code": bson.M{"$in": recipientCodes},
+		"type":                  types.TransactionPayout,
+		"status":                types.PaymentStatusPending,
+	}
+
+	cursor, err := r.txnColl.Find(ctx, filter)
+	if err != nil {
+		log.Error().Err(err).Str("collection", "transactions").Msg("Database query error")
+		return nil, err
+	}
+	defer cursor.Close(ctx)
+
+	var transactions []*models.TransactionModel
+	if err := cursor.All(ctx, &transactions); err != nil {
+		log.Error().Err(err).Str("collection", "transactions").Msg("Database cursor error")
+		return nil, err
+	}
+
+	return transactions, nil
 }
 
 func (r *PaymentRepository) GetRecentPayoutTransactions(ctx context.Context, recipientCode string) ([]*models.TransactionModel, error) {
